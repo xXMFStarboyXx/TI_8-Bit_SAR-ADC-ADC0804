@@ -1,0 +1,105 @@
+//Verilog-AMS HDL for "ADC", "adc0804" "verilogams"
+
+`include "/.apps/MMSIM151/tools.lnx86/spectre/etc/ahdl/disciplines.vams"
+`include "/.apps/MMSIM151/tools.lnx86/spectre/etc/ahdl/constants.vams"
+
+module adc0804 (
+    input n_cs, 
+    input n_rd, 
+    input n_wr, 
+    input clk_in,
+    output reg n_intr,
+    output wire [7:0] data_out,
+    
+    inout vinp, vinn, 
+    inout vref_half, 
+    inout agnd, dgnd, vcc,
+    inout clk_r 
+);
+
+    electrical vinp, vinn, vref_half, agnd, dgnd, vcc, clk_r;
+    
+    reg [7:0] sar_register;
+    real v_ref_full;
+    real v_in_real;
+    real v_dac_val;
+    integer n;
+    
+    parameter STATE_IDLE    = 0;
+    parameter STATE_STARTUP = 1; 
+    parameter STATE_CONVERT = 2; 
+    parameter STATE_DONE    = 3;
+
+    integer state = STATE_IDLE;
+    integer delay_counter;
+
+    // 1. ANALOG BLOCK
+    analog begin
+        // Pin 9 is Vref/2, so Full Scale is 2x
+        v_ref_full = 2.0 * V(vref_half, agnd);
+        
+        v_in_real = V(vinp, vinn);
+        
+        // DAC Equation (Ensure 0.0 to Vref scaling)
+        v_dac_val = (sar_register / 256.0) * v_ref_full;
+    end
+
+    // 2. ASYNC CONTROL
+    always @(negedge n_wr or negedge n_rd) begin
+        if (!n_wr && !n_cs) begin
+            n_intr <= #300 1;            
+            state <= STATE_STARTUP; 
+            delay_counter <= 0;
+            sar_register <= 8'b10000000; // Reset to MSB
+            n <= 7;                 
+        end
+        else if (!n_rd && !n_cs) begin
+            n_intr <= 1; // Clear interrupt on Read
+        end
+    end
+
+    // 3. SYNCHRONOUS FSM
+    always @(posedge clk_in) begin
+        
+        // Debug output to console (Viewable in Output Log)
+        $strobe("Time: %t | State: %d | Bit: %d | SAR: %b | Vin: %f | Vdac: %f", 
+                 $realtime, state, n, sar_register, v_in_real, v_dac_val);
+
+        case (state)
+            STATE_IDLE: begin
+                // Waiting...
+            end
+
+            STATE_STARTUP: begin
+                delay_counter = delay_counter + 1;
+                if (delay_counter >= 8) begin
+                    state <= STATE_CONVERT;
+                end
+            end
+
+            STATE_CONVERT: begin
+                // A. Compare
+                if (v_in_real < v_dac_val) begin
+                    sar_register[n] <= 0; // Clear bit if Vin < Vdac
+                end
+                
+                // B. Shift
+                if (n > 0) begin
+                    n = n - 1;
+                    sar_register[n] <= 1; // Set next bit High
+                end else begin
+                    state <= STATE_DONE;
+                end
+            end
+
+            STATE_DONE: begin
+                n_intr <= 0; 
+                state <= STATE_IDLE;
+            end
+        endcase
+    end
+
+    // 4. OUTPUT
+    assign #(200) data_out = (!n_cs && !n_rd) ? sar_register : 8'bz;
+
+endmodule
